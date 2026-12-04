@@ -1,4 +1,10 @@
-/* Linwood Plant Card v4.3.0 — illustrated plant-care tracker for the Plant Care page.
+/* Linwood Plant Card v4.4.0 — illustrated plant-care tracker for the Plant Care page.
+ * v4.4.0: tap a Watering (or Fresh water) tracker anywhere but its buttons to open its history popup: last watered,
+ *         learned dry-down time, next soil check and number logged; a bar chart of the days between waterings against
+ *         the typical line and check window (bright = the gaps the rhythm is learned from, the striped bar = the gap
+ *         still running); average, range, pace per month, consistency and trend; and every watering newest first with
+ *         the gap before it — unusually short or long gaps flagged (a double log, a missed one) and a two-tap remove —
+ *         plus the "Still moist" soil checks HA's history still holds. Water-kept plants show their recent water changes.
  * v4.3.0: `agenda: false` hides the Due today / week-ahead section. New custom:linwood-plant-pills — Due today, next up
  *         and season as Home-header-style pills for beside the Plant Care title (tap to jump to the plant).
  * v4.2.0: a Water ring beside the Feed ring under each drawing (days to the next soil check — learned or care-guide —
@@ -677,6 +683,35 @@ const lpcWatering = (hass, cfg, p) => {
   return { w, S, dates, gaps, recent, learned, guide, typical, checkDay, last, since, status, left, pct, ckKey, recheckOn, today, learning: learned == null, need: lpcNeeds(status) };
 };
 
+/* Gaps, averages and judgments for the watering history popup. dates: sorted YYYY-MM-DD. r: { typical, check, dry } in days
+ * (check = first day the soil is worth checking, dry = first day it counts as "probably dry"); window = how many recent
+ * gaps the rhythm is learned from. A gap is "odd" when it is under half or over 1.8× the median (a double log, a missed one). */
+const lpcWaterStats = (dates, r, window) => {
+  const gaps = dates.slice(1).map((d, i) => ({ from: dates[i], to: d, d: lpcGap(dates[i], d) }));
+  const ds = gaps.map((g) => g.d), n = ds.length;
+  const med = lpcMedian(ds);
+  gaps.forEach((g, i) => {
+    g.win = i >= n - window;
+    g.odd = n >= 3 && !!med && (g.d <= med * 0.5 ? 'short' : g.d >= med * 1.8 ? 'long' : false);
+    g.k = !r || r.check == null ? null : g.d < r.check ? 'early' : r.dry != null && g.d >= r.dry ? 'late' : 'ok';
+  });
+  /* average, consistency and trend leave the unusual gaps out, so one double log doesn't swing them */
+  const cs = gaps.filter((g) => !g.odd).map((g) => g.d), cn = cs.length;
+  const mean = cn ? cs.reduce((a, b) => a + b, 0) / cn : null;
+  let steady = null;
+  if (cn >= 3) {
+    const cm = lpcMedian(cs), k = cm ? lpcMedian(cs.map((d) => Math.abs(d - cm))) / cm : 0;
+    steady = k <= 0.15 ? ['Very steady', 'gaps stay close to the median'] : k <= 0.3 ? ['Fairly steady', 'a few days either way'] : ['Varies a lot', 'gaps swing widely'];
+  }
+  let trend = null;
+  if (cn >= 4) {
+    const h = Math.min(3, Math.floor(cn / 2)), now = lpcMedian(cs.slice(-h)), before = lpcMedian(cs.slice(-2 * h, -h)), diff = now - before;
+    trend = { dir: Math.abs(diff) >= 1.5 && Math.abs(diff) >= before * 0.15 ? (diff > 0 ? 'up' : 'down') : 'flat', diff, h };
+  }
+  const count = (k) => gaps.filter((g) => g.k === k).length;
+  return { gaps, n, med, mean, min: n ? Math.min(...ds) : null, max: n ? Math.max(...ds) : null, steady, trend, early: count('early'), ok: count('ok'), late: count('late'), odd: gaps.filter((g) => g.odd).length };
+};
+
 const lpcModel = (hass, cfg, p, season) => {
   const st = hass && hass.states[p.entity];
   const locSt = p.location && hass ? hass.states[p.location] : null;
@@ -867,7 +902,12 @@ class LinwoodPlantCard extends HTMLElement {
       this._dlg = document.createElement('dialog');
       this._dlg.className = 'hx';
       this.shadowRoot.append(this._root, this._dlg);
-      this._dlg.addEventListener('close', () => { this._hx = null; this._gd = null; this._hxSig = ''; clearInterval(this._hxTick); });
+      this._dlg.addEventListener('close', () => { this._hx = null; this._gd = null; this._wp = null; this._hxSig = ''; clearInterval(this._hxTick); clearTimeout(this._wpArmT); });
+      // a watering tracker is focusable: Enter / Space opens its history like a tap does
+      this.shadowRoot.addEventListener('keydown', (ev) => {
+        const t = ev.composedPath()[0];
+        if ((ev.key === 'Enter' || ev.key === ' ') && t && t.dataset && t.dataset.pop) { ev.preventDefault(); this._wpOpen(t.dataset.pop); }
+      });
       this._dlg.addEventListener('click', (ev) => { if (ev.target === this._dlg) this._dlg.close(); });
       this._dlg.addEventListener('pointermove', (ev) => this._hxPoint(ev));
       this._dlg.addEventListener('pointerdown', (ev) => this._hxPoint(ev, true));
@@ -914,10 +954,13 @@ class LinwoodPlantCard extends HTMLElement {
 
   /* ---------- actions ---------- */
   _click(ev) {
-    const el = ev.composedPath().find((x) => x.dataset && x.dataset.act);
-    if (!el || el.disabled) return;
+    const path = ev.composedPath();
+    const el = path.find((x) => x.dataset && x.dataset.act);
+    if (!el) { const t = this._popTarget(path); if (t) this._wpOpen(t.dataset.pop); return; }
+    if (el.disabled) return;
     const { act, val } = el.dataset;
     if (act === 'feed') this._log(val, 'feeding');
+    else if (act === 'wpdel') this._wpDel(val, el.dataset.day);
     else if (act === 'water') this._log(val, 'water change');
     else if (act === 'watered') this._wLog(val, lpcKey(new Date()), 'add');
     else if (act === 'moist') this._moist(val);
@@ -938,6 +981,17 @@ class LinwoodPlantCard extends HTMLElement {
     else if (act === 'hxsw') this._hxDo('sw');
     else if (act === 'hxauto') this._hxDo('auto');
     else if (act === 'jump') this._jump(val);
+  }
+
+  /* the watering tracker a tap landed in — unless it landed on one of its controls (buttons, the date picker's label) */
+  _popTarget(path) {
+    for (const n of path) {
+      if (n === this._root || n === this.shadowRoot) return null;
+      if (!n.tagName) continue;
+      if (/^(BUTTON|LABEL|INPUT|SELECT|TEXTAREA|A)$/.test(n.tagName)) return null;
+      if (n.dataset && n.dataset.pop) return n;
+    }
+    return null;
   }
 
   async _call(domain, service, data) {
@@ -1142,11 +1196,14 @@ class LinwoodPlantCard extends HTMLElement {
   _track(o) {
     const esc = this._esc.bind(this);
     const pick = `<label class="btn sec pick" title="${esc(o.pickTitle)}"><ha-icon icon="mdi:calendar-edit"></ha-icon><input type="date" data-act="${o.pickAct}" data-val="${esc(o.val2 || o.val)}" max="${lpcKey(new Date())}" value="${esc(o.pickValue || '')}" aria-label="${esc(o.pickTitle)}" ${o.missing ? 'disabled' : ''}></label>`;
-    return `<section class="trk k-${o.kind} s-${o.st}${o.lrn ? ' lrn' : ''}" style="--sc:${o.sc}">
+    /* `pop`: tapping the tracker anywhere but its buttons opens the history popup for that plant */
+    const pop = o.pop ? ` pop" data-pop="${esc(o.pop)}" tabindex="0" aria-haspopup="dialog" aria-label="${esc(o.popLabel || o.label)}" title="Tap for history and stats` : '';
+    return `<section class="trk k-${o.kind} s-${o.st}${o.lrn ? ' lrn' : ''}${pop}" style="--sc:${o.sc}">
   <div class="th">
     <span class="ti"><ha-icon icon="${o.icon}"></ha-icon></span>
     <span class="tt"><b>${esc(o.label)} · <em>${esc(o.head)}</em></b><i>${esc(o.meta)}</i></span>
     ${o.badge ? `<span class="tb${o.lrn ? ' lrn' : ''}"><b>${esc(o.badge[0])}</b><i>${esc(o.badge[1])}</i></span>` : ''}
+    ${o.pop ? '<span class="tpx" aria-hidden="true"><ha-icon icon="mdi:chevron-right"></ha-icon></span>' : ''}
   </div>
   <div class="ta">
     <button class="btn tgo${o.urgent ? ' go' : ''}" data-act="${o.act}" data-val="${esc(o.val)}" ${o.busy || o.missing || o.doneToday ? 'disabled' : ''}>${o.busy ? '<ha-icon class="spin" icon="mdi:loading"></ha-icon>' : `<ha-icon icon="${o.doneToday ? 'mdi:check' : o.goIcon}"></ha-icon>${esc(o.doneToday ? o.doneLabel : o.goLabel)}`}</button>
@@ -1175,6 +1232,7 @@ class LinwoodPlantCard extends HTMLElement {
     const due = lpcNeeds(w.status), missing = w.status === 'missing', today = !!w.last && w.last === w.today;
     const ent = this._esc(p.entity);
     return this._track({
+      pop: p.entity, popLabel: `${p.name} watering history`,
       kind: 'water', st: w.status, sc: LPC_STATUS[w.status] || '#9aa0aa', lrn: w.learning && w.status !== 'unlogged' && !missing,
       icon: due ? 'mdi:watering-can' : 'mdi:watering-can-outline', label: 'Watering', head, meta,
       badge: missing || w.status === 'unlogged' ? null : w.learning ? [`${Math.min(n, need)}/${need}`, 'learning'] : [`~${typ} d`, 'typical'],
@@ -1191,6 +1249,7 @@ class LinwoodPlantCard extends HTMLElement {
     const head = this._wStatus(w);
     const meta = missing ? `${w.entity} isn’t in Home Assistant` : w.last ? `Changed ${this._date(w.last)} (${this._rel(w.since)}) · next ${this._date(new Date(w.last.getTime() + w.iv * 86400000))}` : 'Not logged yet';
     return this._track({
+      pop: p.entity, popLabel: `${p.name} water-change history`,
       kind: 'water', st: w.status, sc: LPC_STATUS[w.status] || '#9aa0aa',
       icon: 'mdi:water-sync', label: 'Fresh water', head: head.charAt(0).toUpperCase() + head.slice(1), meta,
       badge: [this._span(w.iv), 'cycle'],
@@ -1502,13 +1561,14 @@ class LinwoodPlantCard extends HTMLElement {
 </div>`);
     this._railHook();
     if (this._gd) this._gdPaint();
+    if (this._wp) this._wpPaint();
   }
 
   /* ---------- care guide popup (shares the <dialog> with the humidifier popup) ---------- */
   _gdOpen(entity) {
     const p = this._plant(entity);
     if (!p || !this._dlg || !this._hass) return;
-    this._hx = null; clearInterval(this._hxTick);
+    this._hx = null; this._wp = null; clearInterval(this._hxTick);
     const same = this._gd && this._gd.entity === entity;
     this._gd = { entity };
     this._gdPaint();
@@ -1548,12 +1608,202 @@ class LinwoodPlantCard extends HTMLElement {
 </div>`;
   }
 
+  /* ---------- watering history popup (shares the <dialog>): tap a Watering / Fresh water tracker ----------
+   * Soil plants: every logged watering, the gaps between them as a bar chart against the learned rhythm, averages,
+   * consistency and trend, and the "Still moist" soil checks Home Assistant's history still holds (~10 days).
+   * Water-kept plants: the water changes HA's history still holds, against the fixed cycle. */
+  _wpOpen(entity) {
+    const p = this._plant(entity);
+    const soil = !!(p && p.watering && p.watering.log), fresh = !!(p && p.water && p.water.entity);
+    if (!p || (!soil && !fresh) || !this._dlg || !this._hass) return;
+    this._hx = null; this._gd = null; clearInterval(this._hxTick);
+    const same = this._wp && this._wp.entity === entity;
+    this._wp = { entity, soil, seen: null, err: null, arm: null };
+    this._wpPaint();
+    if (!same) { const w = this._dlg.querySelector('.hxw'); if (w) w.scrollTop = 0; }
+    if (!this._dlg.open) { try { this._dlg.showModal(); } catch (e) { this._dlg.setAttribute('open', ''); } }
+    this._wpFetch();
+  }
+  /* the dates an input_datetime held over the last 60 days (as far back as the recorder keeps) */
+  async _wpFetch() {
+    const x = this._wp, p = x && this._plant(x.entity);
+    if (!x || !p || !this._hass) return;
+    const id = x.soil ? p.watering.checked : p.water.entity;
+    if (!id) { x.seen = []; this._wpPaint(); return; }
+    const t1 = Date.now(), t0 = t1 - 60 * 86400000, tok = (this._wpTok = (this._wpTok || 0) + 1);
+    try {
+      const r = await this._hass.callWS({
+        type: 'history/history_during_period', start_time: new Date(t0).toISOString(), end_time: new Date(t1).toISOString(),
+        entity_ids: [id], minimal_response: true, no_attributes: true, significant_changes_only: false,
+      });
+      if (tok !== this._wpTok || this._wp !== x) return;
+      const days = new Set();
+      lpcHxRows(r && r[id], false).forEach((row) => { const d = String(row.s || '').slice(0, 10); if (LPC_DAY_RE.test(d) && d >= '2001-01-01') days.add(d); });
+      x.seen = [...days].sort();
+    } catch (err) {
+      if (tok !== this._wpTok || this._wp !== x) return;
+      x.seen = []; x.err = (err && err.message) || 'Couldn’t load the history';
+    }
+    this._wpPaint();
+  }
+  /* remove one logged watering: first tap arms the row ("Remove?"), a second tap within 4 s removes it */
+  _wpDel(plantEntity, day) {
+    const x = this._wp; if (!x || !LPC_DAY_RE.test(day || '')) return;
+    clearTimeout(this._wpArmT);
+    if (x.arm === day) { x.arm = null; this._wLog(plantEntity, day, 'remove'); }
+    else { x.arm = day; this._wpArmT = setTimeout(() => { if (this._wp === x) { x.arm = null; this._wpPaint(); } }, 4000); }
+    this._wpPaint();
+  }
+  _wpPaint() { if (this._dlg && this._wp && this._hass) LwMorph.patch(this._dlg, this._wpHtml()); }
+  _wpHtml() {
+    const cfg = this._config, x = this._wp, i = cfg.plants.findIndex((q) => q.entity === x.entity);
+    const p = cfg.plants[i], season = this._season || lpcSeason(this._grow);
+    const m = { ...lpcModel(this._hass, cfg, p, season), i }, esc = this._esc.bind(this), ent = esc(p.entity);
+    const D = (k) => this._date(lpcDayOf(k)), WD = (k) => lpcDayOf(k).toLocaleDateString(undefined, { weekday: 'short' });
+    const plus = (k, n) => { const d = lpcDayOf(k); d.setDate(d.getDate() + n); return lpcKey(d); };
+    const dd = (n) => (n == null ? '—' : this._typ(Math.round(n * 2) / 2));
+    const stateDay = (id) => { const s = id && this._hass.states[id]; const d = s ? String(s.state).slice(0, 10) : ''; return LPC_DAY_RE.test(d) && d >= '2001-01-01' ? d : null; };
+    const BLUE = '#38bdf8', soil = x.soil;
+    const close = '<button class="hxclose" data-act="hxclose" aria-label="Close"><ha-icon icon="mdi:close"></ha-icon></button>';
+
+    /* ---- the dates, the rhythm they're judged against, and the four headline numbers ---- */
+    let dates, r, win, kpis, checks = [], noun, how, empty;
+    if (soil) {
+      const w = m.wat, S = w.S, need = S.learn + 1;
+      dates = w.dates; win = S.window; noun = 'watering';
+      r = w.learned != null ? { typical: w.learned, check: w.checkDay, dry: Math.floor(w.learned + 0.5) + 2, guide: false }
+        : w.guide != null ? { typical: w.guide, check: w.guide, dry: null, guide: true } : null;
+      const seen = new Set(x.seen || []), cur = stateDay(w.w.checked); if (cur) seen.add(cur);
+      checks = dates.length ? [...seen].filter((d) => d >= dates[0] && d <= w.today).sort() : [];
+      const sc = w.status === 'ok' ? BLUE : LPC_STATUS[w.status] || '#9aa0aa';
+      let next;
+      if (w.status === 'missing' || w.status === 'unlogged') next = ['—', '', w.status === 'missing' ? 'Log helper missing' : 'Log a watering to start'];
+      else if (w.status === 'checked') next = [String(Math.max(0, lpcGap(w.today, lpcKey(w.recheckOn)))), 'd', `Still moist · recheck ${this._date(w.recheckOn)}`];
+      else if (w.status === 'ok') next = w.left == null ? ['—', '', 'No check rhythm yet'] : [String(w.left), 'd', `Check ${D(plus(w.last, w.checkDay))}${r && r.dry ? ` · probably dry ${D(plus(w.last, r.dry))}` : ''}`];
+      else if (w.status === 'due') next = ['Today', '', `Day ${w.since}${r && r.dry ? ` · probably dry ${D(plus(w.last, r.dry))}` : ''}`];
+      else next = [`+${w.since - w.checkDay}`, 'd', 'Probably dry — water it'];
+      kpis = [
+        { k: BLUE, icon: 'mdi:watering-can-outline', cap: 'Last watered', b: !w.last ? '—' : w.since === 0 ? 'Today' : String(w.since), u: w.last && w.since ? 'd ago' : '', i: w.last ? `${WD(w.last)} ${D(w.last)}` : 'Not logged yet' },
+        w.learned != null
+          ? { k: BLUE, icon: 'mdi:sprout-outline', cap: 'Dries out in', b: `~${this._typ(w.learned)}`, u: 'd', i: `median of the last ${w.recent.length} gaps` }
+          : { k: '#cbd5e1', icon: 'mdi:school-outline', cap: 'Learning', b: `${Math.min(dates.length, need)}/${need}`, u: '', i: w.guide ? `until then: check every ${w.guide} d` : 'log a few more waterings' },
+        { k: sc, icon: 'mdi:hand-water', cap: 'Soil check', b: next[0], u: next[1], i: next[2] },
+        { k: BLUE, icon: 'mdi:counter', cap: 'Logged', b: String(dates.length), u: dates.length === 1 ? 'watering' : 'waterings', i: dates.length ? `since ${D(dates[0])}` : 'the log keeps the last 20' },
+      ];
+      how = `Once ${S.learn} gaps are logged, the typical dry-down is the median of the last ${S.window} gaps (the bright bars).`
+        + ` The soil check comes at typical × ${S.factor}${w.learned != null ? ` (day ${w.checkDay})` : ''} and from day ${w.learned != null ? r.dry : '(typical + 2)'} it counts as probably dry.`
+        + ` “Still moist” pushes the check back ${S.recheck} days. The log keeps the 20 most recent waterings; soil checks come from Home Assistant’s history, which reaches back about 10 days.`;
+      empty = w.status === 'missing' ? `${w.w.log} isn’t in Home Assistant.` : 'No waterings logged yet. Water when the soil is dry, then tap Watered — after a few, this fills in.';
+    } else {
+      const fw = m.water;
+      const seen = new Set(x.seen || []), cur = fw.last ? lpcKey(fw.last) : null; if (cur) seen.add(cur);
+      dates = [...seen].sort(); win = Infinity; noun = 'water change';
+      r = { typical: fw.iv, check: Math.max(1, fw.iv - 1), dry: fw.iv + 1, guide: false };
+      const sc = fw.status === 'ok' || fw.status === 'soon' ? BLUE : LPC_STATUS[fw.status] || '#9aa0aa';
+      const next = !fw.last ? ['—', '', 'Log a water change to start'] : fw.left < 0 ? [`+${-fw.left}`, 'd', 'Overdue — change it'] : fw.left === 0 ? ['Today', '', 'Change the water today'] : [String(fw.left), 'd', `Next ${this._date(new Date(fw.last.getTime() + fw.iv * 86400000))}`];
+      kpis = [
+        { k: BLUE, icon: 'mdi:water-sync', cap: 'Last changed', b: !fw.last ? '—' : fw.since === 0 ? 'Today' : String(fw.since), u: fw.last && fw.since ? 'd ago' : '', i: fw.last ? `${WD(cur)} ${this._date(fw.last)}` : 'Not logged yet' },
+        { k: BLUE, icon: 'mdi:calendar-sync-outline', cap: 'Cycle', b: String(fw.iv), u: 'd', i: 'fresh water every' },
+        { k: sc, icon: 'mdi:calendar-clock', cap: 'Next change', b: next[0], u: next[1], i: next[2] },
+        { k: BLUE, icon: 'mdi:counter', cap: 'Changes seen', b: x.seen ? String(dates.length) : '…', u: '', i: 'in HA’s history (~10 days)' },
+      ];
+      how = 'The card only stores the latest water change, so earlier ones come from Home Assistant’s history, which reaches back about 10 days.';
+      empty = 'No water changes logged yet.';
+    }
+    const st = lpcWaterStats(dates, r && !r.guide ? r : null, win);
+    const kpiHtml = `<div class="wpk">${kpis.map((k) => `<div class="hxk" style="--k:${k.k}"><span><ha-icon icon="${k.icon}"></ha-icon>${esc(k.cap)}</span><b>${esc(k.b)}${k.u ? `<small>${esc(k.u)}</small>` : ''}</b><i>${esc(k.i)}</i></div>`).join('')}</div>`;
+    const head = `<header class="hxh">
+    <span class="hxi wpi"><ha-icon icon="${soil ? 'mdi:watering-can' : 'mdi:water-sync'}"></ha-icon></span>
+    <span class="hxt"><b>${esc(p.name)}</b><i>${esc(p.species || '')}${p.species ? ' · ' : ''}${soil ? 'watering history' : 'water changes'}</i></span>
+    ${close}
+  </header>`;
+    if (!dates.length) {
+      return `<div class="hxw wpw">${head}${kpiHtml}<div class="hxmsg">${esc(x.seen || soil ? empty : 'Loading…')}</div><div class="sched"><ha-icon icon="mdi:information-outline"></ha-icon><span>${esc(how)}</span></div></div>`;
+    }
+
+    /* ---- chart: one bar per gap (oldest → newest) + the gap that's still running ---- */
+    const KLAB = soil ? { early: 'before the check day', ok: 'in the check window', late: 'after it was probably dry' } : { early: 'early', ok: 'on time', late: 'late' };
+    const KCOL = { early: '#94a3b8', ok: BLUE, late: '#f5b83d' };
+    const last = dates[dates.length - 1], today = lpcKey(new Date()), running = lpcGap(last, today);
+    const cols = st.gaps.slice(-14).map((g) => ({ ...g }));
+    const ymax = Math.max(5, ...cols.map((g) => g.d), running, r ? (r.dry || r.typical) + 1 : 0) + 1;
+    const pc = (v) => f1(Math.min(100, (v / ymax) * 100));
+    const every = Math.ceil((cols.length + 1) / 8);
+    const colHtml = cols.map((g, k) => {
+      const tip = `${D(g.from)} → ${D(g.to)} · ${g.d} day${g.d === 1 ? '' : 's'}${g.k ? ` · ${KLAB[g.k]}` : ''}${g.odd ? ` · unusually ${g.odd}` : ''}`;
+      return `<div class="wpcol${g.win ? ' in' : ''}${g.odd ? ' odd' : ''}" style="--bc:${g.k ? KCOL[g.k] : BLUE}" title="${esc(tip)}"><span class="bar" style="height:${pc(g.d)}%"></span><b style="bottom:${pc(g.d)}%">${g.d}</b></div>`;
+    }).join('');
+    const nowSc = soil ? (m.wat.status === 'ok' ? BLUE : LPC_STATUS[m.wat.status] || BLUE) : (m.water.status === 'ok' || m.water.status === 'soon' ? BLUE : LPC_STATUS[m.water.status] || BLUE);
+    const nowCol = `<div class="wpcol now" style="--bc:${nowSc}" title="${esc(`Since ${D(last)} · day ${running}, still going`)}"><span class="bar" style="height:${pc(Math.max(running, 0.15))}%"></span><b style="bottom:${pc(running)}%">${running}</b></div>`;
+    const xl = [...cols.map((g, k) => (k % every === 0 ? D(g.to) : '')), 'now'].map((t) => `<span>${esc(t)}</span>`).join('');
+    let guides = '';
+    if (r && !r.guide && r.dry != null) guides += `<div class="wpband" style="bottom:${pc(r.check)}%;height:${f1(pc(r.dry) - pc(r.check))}%"></div>`;
+    if (r) guides += `<div class="wpline" style="bottom:${pc(r.typical)}%"><span>${r.guide ? 'care guide' : soil ? 'typical' : 'cycle'} ${dd(r.typical)} d</span></div>`;
+    const legend = [];
+    if (cols.length && st.early + st.ok + st.late) {
+      ['early', 'ok', 'late'].forEach((k) => { if (st[k]) legend.push(`<span class="hxpill"><i style="background:${KCOL[k]}"></i>${st[k]} ${esc(KLAB[k])}</span>`); });
+    }
+    if (st.odd) legend.push(`<span class="hxpill odd"><i></i>${st.odd} unusual gap${st.odd === 1 ? '' : 's'}</span>`);
+    if (soil && st.n > win) legend.push(`<span class="hxpill"><i class="dim"></i>dim = older than the last ${win}</span>`);
+    if (r && !r.guide && r.dry != null) legend.push(`<span class="hxpill"><i class="bd"></i>${soil ? 'check window' : 'due'}</span>`);
+    const chart = `<section class="hxc wpc">
+    <div class="hxch"><span class="hxct"><ha-icon icon="mdi:chart-bar"></ha-icon>Days between ${noun}s</span>
+      <span class="hxrd"><b>${st.n ? `${dd(st.med)} d` : '—'}</b><i>${st.n ? `median of ${st.n} gap${st.n === 1 ? '' : 's'}` : 'needs two ' + noun + 's'}</i></span></div>
+    <div class="wpp">${guides}<div class="wpcols">${colHtml}${nowCol}</div></div>
+    <div class="wpx">${xl}</div>
+    ${legend.length ? `<div class="hxft">${legend.join('')}</div>` : ''}
+  </section>`;
+
+    /* ---- stats ---- */
+    const tr = st.trend, skip = st.odd ? ` · unusual gap${st.odd === 1 ? '' : 's'} left out` : '';
+    const stats = st.n ? [
+      ['Average', st.mean != null ? `${st.mean.toFixed(1).replace(/\.0$/, '')} d` : '—', `median ${dd(st.med)} d${skip}`],
+      ['Range', st.min === st.max ? `${st.min} d` : `${st.min}–${st.max} d`, 'shortest – longest'],
+      ['Pace', st.mean ? `≈${(30 / st.mean).toFixed(1).replace(/\.0$/, '')}` : '—', `${noun}s a month`],
+      ['Consistency', st.steady ? st.steady[0] : '—', st.steady ? st.steady[1] : 'needs 3 regular gaps'],
+      ['Trend', !tr ? '—' : tr.dir === 'up' ? `Longer · +${dd(tr.diff)} d` : tr.dir === 'down' ? `Shorter · −${dd(-tr.diff)} d` : 'Holding steady', !tr ? 'needs 4 regular gaps' : `last ${tr.h} vs the ${tr.h} before${skip}`],
+      soil
+        ? ['Soil checks', String(checks.length), checks.length ? `“still moist”, last ${D(checks[checks.length - 1])}` : 'none in the last ~10 days']
+        : ['On time', st.early + st.ok + st.late ? `${st.ok + st.early} of ${st.n}` : '—', `within the ${r.typical}-day cycle`],
+    ].map(([a, b, c]) => `<div class="wps"><i>${esc(a)}</i><b>${esc(b)}</b><small>${esc(c)}</small></div>`).join('') : '';
+
+    /* ---- history list, newest first: waterings (with the gap before each) and soil checks ---- */
+    const busy = this._busy[`w:${p.entity}`];
+    const rows = [];
+    dates.forEach((d, j) => {
+      const g = j ? st.gaps[j - 1] : null;
+      const sub = !g ? `First ${noun} in the log`
+        : `${g.d} d after the one before${g.k ? ` · ${KLAB[g.k]}` : ''}${g.odd === 'short' ? ' · much shorter than usual — logged twice?' : g.odd === 'long' ? ' · much longer than usual — one missed?' : ''}`;
+      const arm = x.arm === d;
+      const del = soil ? `<button class="wpdel${arm ? ' arm' : ''}" data-act="wpdel" data-val="${ent}" data-day="${d}" ${busy ? 'disabled' : ''} aria-label="${esc(arm ? `Tap again to remove ${D(d)}` : `Remove the watering on ${D(d)}`)}" title="${arm ? 'Tap again to remove' : 'Remove this watering'}">${arm ? 'Remove?' : '<ha-icon icon="mdi:close"></ha-icon>'}</button>` : '';
+      rows.push({ d, o: 1, html: `<li class="wpr${g && g.odd ? ' odd' : ''}" style="--bc:${g && g.k ? KCOL[g.k] : BLUE}"><span class="wpd"><b>${esc(WD(d))}</b><i>${esc(D(d))}</i></span><span class="wpm"><ha-icon icon="${soil ? 'mdi:watering-can' : 'mdi:water-sync'}"></ha-icon></span><span class="wpt"><b>${soil ? 'Watered' : 'Water changed'}${d === today ? ' · today' : ''}</b><i>${esc(sub)}</i></span>${g ? `<span class="wpg">${g.d} d</span>` : '<span></span>'}${del}</li>` });
+    });
+    checks.forEach((d) => {
+      const before = dates.filter((w) => w <= d).pop();
+      rows.push({ d, o: 2, html: `<li class="wpr chk"><span class="wpd"><b>${esc(WD(d))}</b><i>${esc(D(d))}</i></span><span class="wpm"><ha-icon icon="mdi:hand-water"></ha-icon></span><span class="wpt"><b>Checked · still moist</b><i>${before ? `day ${lpcGap(before, d)} after watering` : ''}</i></span><span></span>${soil ? '<span></span>' : ''}</li>` });
+    });
+    rows.sort((a, b) => (a.d === b.d ? b.o - a.o : a.d < b.d ? 1 : -1));
+    const list = `<section class="hxc wpl"><div class="hxch"><span class="hxct"><ha-icon icon="mdi:history"></ha-icon>History</span><span class="hxrd"><i>${dates.length} ${noun}${dates.length === 1 ? '' : 's'}${checks.length ? ` · ${checks.length} soil check${checks.length === 1 ? '' : 's'}` : ''}</i></span></div>
+    <ol class="wpli${soil ? ' del' : ''}">${rows.map((q) => q.html).join('')}</ol></section>`;
+
+    return `<div class="hxw wpw">
+  ${head}
+  ${kpiHtml}
+  ${chart}
+  ${stats ? `<div class="wpsg">${stats}</div>` : ''}
+  ${list}
+  <div class="sched"><ha-icon icon="mdi:information-outline"></ha-icon><span>${esc(how)}</span></div>
+  ${x.err ? `<div class="hxmsg err">${esc(x.err)}</div>` : ''}
+  ${this._err ? `<div class="hxmsg err">${esc(this._err)}</div>` : ''}
+</div>`;
+  }
+
   /* ---------- humidifier popup: humidity + temperature history, on/off, Auto ---------- */
   _hxEnts(h) { return { sw: h.entity, power: h.power, hum: h.history_humidity || h.humidity, temp: h.temperature, auto: h.automation }; }
   _hxOpen(plantEntity) {
     const p = this._config.plants.find((x) => x.entity === plantEntity);
     if (!p || !p.humidifier || !p.humidifier.entity || !this._dlg || !this._hass) return;
-    this._gd = null;
+    this._gd = null; this._wp = null;
     this._hx = { p, h: p.humidifier, range: this._hxRange || 24, data: null, err: null, hov: null, busy: null };
     this._hxSig = '';
     this._hxPaint();
@@ -1954,6 +2204,15 @@ h3 { margin:0; font-size:20px; font-weight:700; letter-spacing:-.01em; white-spa
 .ta .btn { height:42px; }
 .ta .tgo { flex:1; min-width:0; }
 .ta .moist { padding:0 12px; }
+.trk.pop { cursor:pointer; -webkit-tap-highlight-color:transparent; }
+.trk.pop .th { grid-template-columns:auto minmax(0,1fr) auto auto; }
+.trk.pop:hover { background:color-mix(in srgb, var(--tc) 10%, rgba(255,255,255,0.03)); border-color:color-mix(in srgb, var(--tc) 32%, transparent); }
+.trk.pop.s-due:hover, .trk.pop.s-overdue:hover, .trk.pop.s-unlogged:hover { background:color-mix(in srgb, var(--sc) 15%, transparent); }
+.trk.pop:focus-visible { outline:2px solid var(--tc); outline-offset:2px; }
+.trk.pop:active:not(:has(button:active, label:active)) { transform:scale(.99); }
+.tpx { display:flex; align-items:center; margin-right:-4px; color:#6b7280; transition:color .2s, transform .2s; }
+.tpx ha-icon { --mdc-icon-size:18px; }
+.trk.pop:hover .tpx { color:var(--tc); transform:translateX(2px); }
 .trk.k-water .btn.go { background:linear-gradient(145deg,#38bdf8,#0284c7); color:#03182a; box-shadow:0 6px 20px -8px rgba(56,189,248,.7); }
 /* ---- light (only when something's wrong) + humidifier rows ---- */
 .glr, .hum { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px; width:100%; padding:10px 12px; border-radius:15px; text-align:left; background:rgba(255,255,255,0.035); border:1px solid rgba(255,255,255,0.06); transition:background .25s, border-color .25s; }
@@ -2075,6 +2334,59 @@ h3 { margin:0; font-size:20px; font-weight:700; letter-spacing:-.01em; white-spa
 .guide ul li::before { content:''; position:absolute; left:3px; top:7px; width:6px; height:6px; border-radius:50%; background:var(--pc); opacity:.8; }
 .gdi { background:color-mix(in srgb, var(--pc) 16%, transparent); color:var(--pc); }
 .gdx { display:flex; flex-wrap:wrap; gap:4px 16px; }
+/* ---- watering history popup ---- */
+.wpi { background:rgba(56,189,248,0.16); color:#38bdf8; }
+.wpk { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; }
+.wpk .hxk b { font-size:26px; }
+.wpk .hxk b small { font-size:13px; margin-left:4px; }
+.wpk .hxk i { white-space:normal; line-height:1.35; }
+.wpc .hxch { min-height:0; align-items:center; }
+.wpp { position:relative; height:150px; margin:18px 0 0; border-bottom:1px solid rgba(255,255,255,0.10); }
+.wpband { position:absolute; left:0; right:0; background:rgba(74,222,128,0.08); border-top:1px dashed rgba(74,222,128,0.3); border-bottom:1px dashed rgba(74,222,128,0.3); pointer-events:none; }
+.wpline { position:absolute; left:0; right:0; height:0; border-top:1px dashed rgba(255,255,255,0.35); pointer-events:none; }
+.wpline span { position:absolute; right:0; bottom:2px; font-size:10.5px; font-weight:600; color:#9aa0aa; background:#191c22; padding:0 4px; border-radius:4px; }
+.wpcols { position:absolute; inset:0; display:flex; align-items:stretch; gap:6px; padding:0 2px; }
+.wpcol { position:relative; flex:1 1 0; min-width:0; max-width:56px; }
+.wpcol .bar { position:absolute; left:12%; right:12%; bottom:0; border-radius:6px 6px 2px 2px; background:color-mix(in srgb, var(--bc) 40%, transparent); transition:height .3s; }
+.wpcol.in .bar { background:var(--bc); box-shadow:0 0 14px -4px var(--bc); }
+.wpcol.odd .bar { outline:2px dashed #f5b83d; outline-offset:2px; }
+.wpcol.now .bar { background:repeating-linear-gradient(-45deg, color-mix(in srgb, var(--bc) 30%, transparent) 0 4px, transparent 4px 8px); border:1.5px dashed var(--bc); border-bottom:none; }
+.wpcol b { position:absolute; left:0; right:0; margin-bottom:3px; text-align:center; font-size:11.5px; font-weight:700; font-variant-numeric:tabular-nums; color:#e5e7eb; }
+.wpcol:not(.in):not(.now) b { color:#8b919c; }
+.wpcol.now b { color:var(--bc); }
+.wpx { display:flex; gap:6px; padding:0 2px; }
+.wpx span { flex:1 1 0; min-width:0; max-width:56px; text-align:center; font-size:10.5px; color:#6b7280; white-space:nowrap; overflow:visible; }
+.wpx span:last-child { color:#9aa0aa; font-weight:600; }
+.hxpill.odd i { background:none; outline:2px dashed #f5b83d; outline-offset:-1px; border-radius:2px; }
+.hxpill i.dim { background:rgba(56,189,248,0.4); }
+.hxpill i.bd { background:rgba(74,222,128,0.25); border:1px dashed rgba(74,222,128,0.5); }
+.wpsg { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:8px; }
+.wps { display:flex; flex-direction:column; gap:2px; padding:10px 12px; border-radius:14px; background:rgba(255,255,255,0.035); border:1px solid rgba(255,255,255,0.05); min-width:0; }
+.wps i { font-style:normal; font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; font-weight:700; color:#8b919c; }
+.wps b { font-size:16px; font-weight:700; color:#f3f4f6; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.wps small { font-size:11.5px; color:#9aa0aa; line-height:1.3; }
+.wpli { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }
+.wpr { display:grid; grid-template-columns:52px 28px minmax(0,1fr) auto; align-items:center; gap:10px; padding:9px 2px; border-top:1px solid rgba(255,255,255,0.05); }
+.wpli.del .wpr { grid-template-columns:52px 28px minmax(0,1fr) auto 34px; }
+.wpr:first-child { border-top:none; }
+.wpd { display:flex; flex-direction:column; line-height:1.2; }
+.wpd b { font-size:11px; letter-spacing:.08em; text-transform:uppercase; font-weight:700; color:#8b919c; }
+.wpd i { font-style:normal; font-size:13.5px; font-weight:600; color:#e5e7eb; white-space:nowrap; }
+.wpm { width:28px; height:28px; border-radius:9px; display:flex; align-items:center; justify-content:center; background:rgba(56,189,248,0.14); color:#38bdf8; }
+.wpm ha-icon { --mdc-icon-size:16px; }
+.wpr.chk .wpm { background:rgba(125,211,252,0.08); color:#7dd3fc; }
+.wpt { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.wpt b { font-size:13.5px; font-weight:600; color:#e5e7eb; }
+.wpr.chk .wpt b { color:#9aa0aa; font-weight:500; }
+.wpt i { font-style:normal; font-size:12px; line-height:1.35; color:#9aa0aa; }
+.wpr.odd .wpt i { color:#f5b83d; }
+.wpg { padding:3px 8px; border-radius:8px; font-size:12px; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; background:color-mix(in srgb, var(--bc) 16%, transparent); color:color-mix(in srgb, var(--bc) 70%, #fff); }
+.wpr.odd .wpg { outline:1.5px dashed #f5b83d; }
+.wpdel { justify-self:end; min-width:30px; height:30px; padding:0 6px; border-radius:9px; display:flex; align-items:center; justify-content:center; color:#6b7280; font-size:12px; font-weight:700; white-space:nowrap; transition:background .15s, color .15s; }
+.wpdel:hover { background:rgba(248,113,113,0.10); color:#f87171; }
+.wpdel ha-icon { --mdc-icon-size:16px; }
+.wpdel.arm { background:rgba(248,113,113,0.18); color:#fecaca; }
+.wpli.del .wpr:has(.wpdel.arm) { grid-template-columns:52px 28px minmax(0,1fr) auto auto; }
 .clear { display:block; font-size:12.5px; font-weight:600; color:#f87171; padding:4px 2px; }
 .undo { position:sticky; bottom:12px; z-index:5; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:11px 14px; border-radius:16px; background:rgba(16,40,26,.92); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px); border:1px solid rgba(74,222,128,0.35); font-size:14px; color:#d1fae5; box-shadow:0 10px 30px -10px rgba(0,0,0,.6); }
 .undo span { display:flex; align-items:center; gap:8px; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -2207,6 +2519,15 @@ dialog.hx[open] { animation:hxin .22s cubic-bezier(.2,.8,.2,1); }
   .hxw { padding:14px; gap:12px; border-radius:22px; }
   .hxk b { font-size:26px; }
   .hxk i { white-space:normal; line-height:1.35; }
+  .wpk { grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; }
+  .wpk .hxk { padding:10px 12px; }
+  .wpk .hxk b { font-size:22px; }
+  .wpsg { grid-template-columns:repeat(2, minmax(0,1fr)); }
+  .wpp { height:130px; }
+  .wpcols, .wpx { gap:4px; }
+  .wpr { grid-template-columns:46px 26px minmax(0,1fr) auto; gap:8px; }
+  .wpli.del .wpr { grid-template-columns:46px 26px minmax(0,1fr) auto 30px; }
+  .wpli.del .wpr:has(.wpdel.arm) { grid-template-columns:46px 26px minmax(0,1fr) auto auto; }
   .hxctl { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
   .hxsw, .hxau { padding:10px 11px; gap:9px; }
   .hxpw { width:38px; height:38px; }
